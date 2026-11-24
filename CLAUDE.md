@@ -14,7 +14,7 @@ tests dans `test_main.py` (pytest). CI : `.github/workflows/docker.yml` publie
 l'image sur ghcr (push sur `main`, tags `v*`, lancement manuel possible).
 
 ## Commandes (vérifiées le 2026-10-08)
-- Tests : `.venv/bin/python -m pytest -q` (331 tests, environ 2 s).
+- Tests : `.venv/bin/python -m pytest -q` (343 tests, environ 2 s).
 - Lancer en local : `.venv/bin/uvicorn main:app --reload --port 8000` (avec un `.env`).
 - Conteneur : **Podman**, pas Docker, sur ce poste (`podman build -t diun-dispatcher .`).
 
@@ -67,7 +67,7 @@ Requises : `COOLIFY_API_URL` (jamais `COOLIFY_URL`, que Coolify écrase), `COOLI
   toutes les `COOLIFY_PROBE_SECONDS`. Au retour, avec `AUTO_DEPLOY`, rejeu un service à la
   fois (`DEPLOY_PAUSE_SECONDS` entre deux, seul un `update` du tag en service) et UN
   seul compte rendu final ; sinon une notification qui liste les mises à jour manquées. File
-  en mémoire. Ne pas remettre une notification par alerte Diun.
+  persistée dans `pending_redeploys.json` (voir ci-dessous). Ne pas remettre une notification par alerte Diun.
 - Base de données autonome Coolify (issue #25) : cherchée seulement si aucun service ne correspond et
   pour un `update` ; conteneur nommé par l'uuid de la base, même dépôt et même tag. Redémarrée par
   `databases/{uuid}/restart` (tire l'image) dans la même file que les services, seulement avec
@@ -82,6 +82,7 @@ Requises : `COOLIFY_API_URL` (jamais `COOLIFY_URL`, que Coolify écrase), `COOLI
   aiguille via `_application_uuids`) et suivie par `wait_for_application_deployment`, dans la même file que les
   services (un seul déploiement pour plusieurs conteneurs annexes). Pas de coordination avec `rebuild_applications`
   (aucun verrou commun) : une reconstruction sur image de base et ce déploiement peuvent se chevaucher.
+- Redéploiements en attente persistés (issue #24) : `pending_redeploys.json` (à côté de `CACHE_FILE`, volume `/data`) garde les redémarrages non acceptés par Coolify (`_unconfirmed`, dans l'ordre) et `_coolify_missed` ; relus au démarrage (`resume_pending`), lot de reprise avec rapport « Resumed after a restart » ; reprise des manqués via la sonde Coolify habituelle. Une entrée n'est effacée qu'après acceptation du redémarrage par Coolify. Pas de `deploy_link` dans le fichier (il contient `WEBHOOK_SECRET`) : reconstruit. Le dispatcher (`COOLIFY_RESOURCE_UUID`, injecté par Coolify) est redémarré en dernier, après le rapport, sans suivi ; son entrée est effacée dès l'acceptation, sinon boucle de redémarrage.
 - Image de base : reconstruction une à une, arrêt au premier échec, autre majeure = annonce. Un redémarrage du dispatcher au milieu d'une reconstruction la reprend au démarrage suivant (`rebuild_state.json` dans `/data`, volume obligatoire) : ne pas redéployer le dispatcher n'est plus nécessaire, mais le déploiement en cours se termine côté Coolify. Ne jamais afficher `WEBHOOK_SECRET` ni le jeton Coolify (ni dans les journaux).
 
 ## Reprise de session
