@@ -4017,6 +4017,7 @@ def _forget_memory():
     main._unconfirmed.clear()
     main._coolify_missed.clear()
     main._database_uuids.clear()
+    main._application_uuids.clear()
     main._coolify_down_since = None
 
 
@@ -4254,6 +4255,34 @@ def test_resumed_database_entry_still_goes_to_the_databases_api():
         main.resume_pending()
     assert "db-uuid" in main._database_uuids
     assert main._batch_queue == ["db-uuid"]
+
+
+def test_resumed_application_entry_still_goes_to_the_deploy_api():
+    import main
+    _forget_memory()
+    with patch.dict(os.environ, STATE_ENV, clear=True), patch("main.spawn", new=lambda c: c.close()):
+        main._application_uuids.add(APP_UUID)
+        _schedule(APP_UUID, f"db-{APP_UUID}-20261027T170121", "mysql:8.4")
+    assert json.loads(main.PENDING_STATE_FILE.read_text())["redeploys"][0]["application"] is True
+    _forget_memory()
+    main._application_uuids.clear()
+    with patch.dict(os.environ, STATE_ENV, clear=True), patch("main.spawn", new=lambda c: c.close()):
+        main.resume_pending()
+    assert APP_UUID in main._application_uuids, "else the restart API of services would be called"
+    assert main._batch_queue == [APP_UUID]
+
+
+def test_resumed_service_entry_is_not_taken_for_an_application():
+    import main
+    _forget_memory()
+    main._application_uuids.clear()
+    with patch.dict(os.environ, STATE_ENV, clear=True), patch("main.spawn", new=lambda c: c.close()):
+        _schedule("svc-1", "nextcloud", "nextcloud:34")
+    assert json.loads(main.PENDING_STATE_FILE.read_text())["redeploys"][0]["application"] is False
+    _forget_memory()
+    with patch.dict(os.environ, STATE_ENV, clear=True), patch("main.spawn", new=lambda c: c.close()):
+        main.resume_pending()
+    assert "svc-1" not in main._application_uuids and main._batch_queue == ["svc-1"]
 
 
 def test_missed_updates_are_kept_and_replayed_after_a_restart():

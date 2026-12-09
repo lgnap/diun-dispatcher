@@ -1332,6 +1332,7 @@ def _save_pending_state() -> bool:
             "items": [list(item) for item in p["items"]], "baseline": p["baseline"],
             "server": p["server"], "since": p["since"], "requested": p["requested"],
             "database": p["uuid"] in _database_uuids,
+            "application": p["uuid"] in _application_uuids,
         } for p in _merge_entries(_unconfirmed)]
         PENDING_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
         temporary = PENDING_STATE_FILE.with_name(PENDING_STATE_FILE.name + ".tmp")
@@ -1391,7 +1392,8 @@ def _restore_entries(redeploys) -> list[dict]:
                      "items": [(str(n), str(i)) for n, i in e["items"]],
                      "baseline": str(e.get("baseline", "")), "server": str(e.get("server", "unknown")),
                      "since": float(e.get("since", time.time())),
-                     "requested": float(e.get("requested", 0)), "database": bool(e.get("database"))}
+                     "requested": float(e.get("requested", 0)), "database": bool(e.get("database")),
+                     "application": bool(e.get("application"))}
         except Exception as err:
             logger.warning(f"Ignoring a malformed entry of {PENDING_STATE_FILE}: {type(err).__name__}")
             continue
@@ -1402,9 +1404,11 @@ def _restore_entries(redeploys) -> list[dict]:
             continue
         valid.append(entry)
     databases = {e["uuid"] for e in valid if e["database"]}
+    applications = {e["uuid"] for e in valid if e["application"]}
     restored = _merge_entries(valid)
     for r in restored:
         r["database"] = r["uuid"] in databases
+        r["application"] = r["uuid"] in applications
     return restored
 
 
@@ -1435,6 +1439,9 @@ def resume_pending() -> None:
     for pending in restored:
         if pending["database"]:
             _database_uuids.add(pending["uuid"])
+        if pending["application"]:
+            # Else the resume would call the restart of a service instead of the deployment
+            _application_uuids.add(pending["uuid"])
     if restored:
         logger.info(f"Resuming {len(restored)} redeploy(s) pending at the last stop")
         for pending in restored:
