@@ -343,16 +343,20 @@ probe comes `COOLIFY_PROBE_SECONDS` after the start). `AUTO_DEPLOY` is read agai
 moment (changing a variable in Coolify restarts the dispatcher): without it, nothing is
 restarted, one notification lists the pending resources with their deploy links, and they are
 erased from the file; a standalone database also needs `DATABASE_AUTO_DEPLOY`. A missing,
-unreadable or partly malformed file only logs a warning (the valid entries are still resumed).
+unreadable or partly malformed file only logs a warning: the valid entries, pending restarts
+and missed updates alike, are still resumed, and the malformed ones are dropped from the file.
 The file holds no secret: deploy links are rebuilt on resume.
 
 The time of each restart request is written to the file **before** the call to Coolify. A request
 that got no answer (timeout, or the dispatcher stopped during the call) may nevertheless have been
 accepted: the entry is kept, and at the next start the service is not restarted again until the
 5-minute hold has elapsed since that original request (the service stays locked meanwhile, so
-`/deploy` refuses it), so that two restarts never overlap. Entries never requested (stop during the
-grouping window) restart immediately. The only remaining case is a restart accepted by Coolify but
-whose request time could not be written to the file.
+`/deploy` refuses it). Then, for every resumed entry, requested or not, the dispatcher waits until
+the service is back at the status it had before (polled every 15 s, lock held): the lock that kept
+its restarts apart lived in memory, so a restart accepted just before the stop, or a manual
+`/deploy`, may still be running after the hold. A service already back restarts immediately; one
+that is not back after 15 minutes is restarted anyway, with a warning in the log, since the update
+may be what repairs it. An application is not waited for: Coolify queues its deployments.
 
 When the dispatcher's own service (`COOLIFY_RESOURCE_UUID`, which Coolify injects into the
 container) is part of a batch, it is restarted **last**: after the other services and after the

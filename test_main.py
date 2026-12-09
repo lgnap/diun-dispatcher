@@ -4330,7 +4330,7 @@ def _state():
     return json.loads(main.PENDING_STATE_FILE.read_text())
 
 
-def _resume_and_run(env=STATE_ENV, trigger=None, notes=None):
+def _resume_and_run(env=STATE_ENV, trigger=None, notes=None, status=None):
     """Start the dispatcher again and let what it spawned run."""
     import main
     triggered = []
@@ -4347,7 +4347,7 @@ def _resume_and_run(env=STATE_ENV, trigger=None, notes=None):
     with patch.dict(os.environ, env, clear=True), \
          patch("main.spawn", new=lambda c: spawned.append(c)), \
          patch("main.trigger_coolify", new=trigger or default_trigger), \
-         patch("main.get_service_status", new=AsyncMock(return_value="running:healthy")), \
+         patch("main.get_service_status", new=status or AsyncMock(return_value="running:healthy")), \
          patch("main.watch_deployment", new=watch), \
          patch("main.send_notification", new=lambda urls, title, body, **k: notes.append((title, body, k))):
         main.resume_pending()
@@ -4686,7 +4686,7 @@ def _requested_ago(seconds, uuid="svc-1"):
     main.PENDING_STATE_FILE.write_text(json.dumps(state))
 
 
-def _resume_recording_sleeps():
+def _resume_recording_sleeps(status=None):
     """Resume, with every sleep recorded; also what the trigger saw when it ran."""
     import main
     log = []
@@ -4700,8 +4700,109 @@ def _resume_recording_sleeps():
         return {"ok": True, "deployment_uuid": None}
 
     with patch("main.asyncio.sleep", new=sleep):
-        _resume_and_run(trigger=trigger)
+        _resume_and_run(trigger=trigger, status=status)
     return log, [e[1] for e in log if e[0] == "trigger"]
+
+
+def _statuses(*sequence):
+    """A status reader answering the sequence, then its last value for ever."""
+    answers = list(sequence)
+    return AsyncMock(side_effect=lambda *a, **k: answers.pop(0) if len(answers) > 1 else answers[0])
+
+
+def test_resume_waits_for_a_service_still_restarting_after_the_hold():
+    # A restart accepted just before the stop can still be running 5 min later (large pull)
+    _stopped_with(("svc-1", "nextcloud", "nextcloud:34"))
+    _requested_ago(6 * 60)
+    status = _statuses("restarting:unknown", None, "running:unhealthy", "running:healthy")
+    log, triggered = _resume_recording_sleeps(status)
+    assert triggered == ["svc-1"], "one restart only"
+    before = log[:log.index(("trigger", "svc-1"))]
+    assert [e[1] for e in before] == [15, 15, 15], "polled until back at its baseline"
+    assert all(e[2] for e in before), "the service lock is held during the wait (/deploy refused)"
+
+
+def test_resume_waits_for_a_service_not_back_even_if_never_requested():
+    # Its lock lived in memory only: a manual /deploy may be running
+    _stopped_with(("svc-1", "nextcloud", "nextcloud:34"))
+    _requested_ago(None)
+    log, triggered = _resume_recording_sleeps(_statuses("exited", "running:healthy"))
+    assert triggered == ["svc-1"]
+    assert [e[1] for e in log[:log.index(("trigger", "svc-1"))]] == [15]
+
+
+def test_resume_gives_up_waiting_for_a_service_that_does_not_come_back(caplog):
+    import main
+    _stopped_with(("svc-1", "nextcloud", "nextcloud:34"))
+    _requested_ago(None)
+    with caplog.at_level("WARNING"):
+        log, triggered = _resume_recording_sleeps(_statuses("exited"))
+    assert triggered == ["svc-1"], "the update may be what repairs it"
+    waited = sum(e[1] for e in log[:log.index(("trigger", "svc-1"))])
+    assert waited == main.WATCH_TIMEOUT_SECONDS
+    assert "not back" in caplog.text
+
+
+def test_resume_does_not_read_the_status_of_an_application_before_its_deployment():
+    import main
+    _forget_memory()
+    with patch.dict(os.environ, STATE_ENV, clear=True), patch("main.spawn", new=lambda c: c.close()):
+        main._application_uuids.add(APP_UUID)
+        _schedule(APP_UUID, f"db-{APP_UUID}-20261027T170121", "mysql:8.4")
+    _forget_memory()
+    status = _statuses("exited")
+    with patch("main.wait_for_application_deployment", new=AsyncMock(return_value="finished")):
+        triggered, notes = _resume_and_run(status=status)
+    assert triggered == [APP_UUID] and status.await_count == 0
+
+
+def test_a_batch_that_was_not_resumed_does_not_wait_for_the_service():
+    import asyncio
+    import main
+    _forget_memory()
+    slept, redeployed = [], []
+    groups = [("svc-1", {"uuid": "svc-1", "containers": ["nextcloud"], "images": ["nextcloud:34"],
+                         "baseline": "running:healthy"})]
+
+    async def sleep(seconds):
+        slept.append(seconds)
+
+    async def redeploy(url, token, uuid, pending, outcomes=None):
+        redeployed.append(uuid)
+
+    with patch("main.asyncio.sleep", new=sleep), patch("main._redeploy", new=redeploy), \
+         patch("main.spawn", new=lambda c: c.close()), \
+         patch("main.get_service_status", new=_statuses("exited")):
+        asyncio.run(main.run_redeploys("http://c", "t", lambda: groups.pop(0) if groups else None))
+    assert redeployed == ["svc-1"] and slept == []
+
+
+def test_a_malformed_missed_update_is_ignored_and_the_valid_ones_are_kept(caplog):
+    import main
+    _forget_memory()
+    good = {"container": "nextcloud", "status": "update", "hostname": "host"}
+    main.PENDING_STATE_FILE.write_text(json.dumps({"redeploys": [], "missed": {
+        "nextcloud:34": good, "b:1": 5, "c:1": {"status": "update"},
+        "d:1": {"container": ["x"], "status": "update"}, "e:1": {"container": "e", "status": 3}}}))
+    with patch.dict(os.environ, STATE_ENV, clear=True), caplog.at_level("WARNING"), \
+         patch("main.probe_coolify_until_back", new=lambda: AsyncMock()()), \
+         patch("main.spawn", new=lambda c: c.close()):
+        main.resume_pending()
+    assert main._coolify_missed == {"nextcloud:34": good}
+    assert caplog.text.count("Ignoring a malformed missed update") == 4
+    assert _state()["missed"] == {"nextcloud:34": good}, "the file no longer holds the malformed ones"
+
+
+def test_only_malformed_missed_updates_do_not_start_the_probe(caplog):
+    import main
+    _forget_memory()
+    main.PENDING_STATE_FILE.write_text(json.dumps({"redeploys": [], "missed": {"b:1": 5}}))
+    probes = []
+    with patch.dict(os.environ, STATE_ENV, clear=True), \
+         patch("main.probe_coolify_until_back", new=lambda: probes.append(1)), \
+         patch("main.spawn", new=lambda c: None):
+        main.resume_pending()
+    assert probes == [] and not main.coolify_is_down() and not main.PENDING_STATE_FILE.exists()
 
 
 def test_resume_waits_for_the_rest_of_the_hold_after_a_recent_request():

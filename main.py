@@ -1121,6 +1121,29 @@ async def hold_after_restart(uuid: str) -> None:
         await asyncio.sleep(remaining)
 
 
+async def wait_until_back(coolify_url: str, coolify_token: str, uuid: str, baseline: str,
+                          containers: str) -> None:
+    """Before a restart resumed after a stop of the dispatcher: wait until the service is
+    back at its baseline. The lock that kept its restarts apart lived in memory, so one
+    accepted just before the stop (or a manual /deploy) may still be running, whatever the
+    hold says. Returns at once when the service is back; gives up after
+    WATCH_TIMEOUT_SECONDS, since the update may be what repairs it."""
+    waited = 0
+    while True:
+        status = await get_service_status(coolify_url, coolify_token, uuid)
+        if status is not None and status_is_at_least(status, baseline):
+            return
+        if waited >= WATCH_TIMEOUT_SECONDS:
+            logger.warning(f"{containers} (service {uuid}) is not back after {waited // 60} min "
+                           f"(status={status}): restarting it anyway")
+            return
+        if not waited:
+            logger.info(f"{containers} (service {uuid}) is not back yet (status={status}): "
+                        f"waiting before its resumed restart")
+        await asyncio.sleep(WATCH_SLOW_INTERVAL_SECONDS)
+        waited += WATCH_SLOW_INTERVAL_SECONDS
+
+
 def deploy_pause_seconds() -> float:
     """Pause between two services redeployed one after the other."""
     raw = os.getenv("DEPLOY_PAUSE_SECONDS", "").strip()
@@ -1208,6 +1231,9 @@ async def run_redeploys(coolify_url: str, coolify_token: str, next_group) -> lis
             if pending.get("requested"):
                 # Resumed after a request that may have been accepted: let the hold run out
                 await hold_after_restart(uuid)
+            if pending.get("resumed") and pending.get("baseline") and uuid not in _application_uuids:
+                await wait_until_back(coolify_url, coolify_token, uuid, pending["baseline"],
+                                      ", ".join(pending["containers"]))
             await _redeploy(coolify_url, coolify_token, uuid, pending, outcomes=outcomes)
         except Exception as e:
             logger.exception(f"Redeploy of {pending['containers']} failed")
@@ -1412,6 +1438,19 @@ def _restore_entries(redeploys) -> list[dict]:
     return restored
 
 
+def _restore_missed(missed) -> dict[str, dict]:
+    """The valid missed updates of the file; the others are logged and left out."""
+    valid = {}
+    for image, event in (missed.items() if isinstance(missed, dict) else []):
+        if (isinstance(event, dict) and isinstance(event.get("container"), str)
+                and isinstance(event.get("status"), str)
+                and isinstance(event.get("hostname", ""), str)):
+            valid[str(image)] = event
+        else:
+            logger.warning(f"Ignoring a malformed missed update of {PENDING_STATE_FILE}")
+    return valid
+
+
 def resume_pending() -> None:
     """At startup: carry on with the restarts and the missed updates the last run left."""
     global _batch_running, _coolify_down_since
@@ -1420,7 +1459,7 @@ def resume_pending() -> None:
     coolify_url = os.getenv("COOLIFY_API_URL", "").strip()
     coolify_token = os.getenv("COOLIFY_TOKEN", "").strip()
     restored = [r for r in _restore_entries(state.get("redeploys")) if r["uuid"] not in _pending_redeploys]
-    missed = dict(missed) if isinstance(missed, dict) else {}
+    missed = _restore_missed(missed)
     if (restored or missed) and not (coolify_url and coolify_token):
         logger.warning("Redeploys were pending but COOLIFY_API_URL or COOLIFY_TOKEN is not set")
         return
@@ -1449,6 +1488,7 @@ def resume_pending() -> None:
                 # A request may have been accepted without our knowing: the hold counts from it
                 _last_restart_request[pending["uuid"]] = max(
                     _last_restart_request.get(pending["uuid"], 0), pending["requested"])
+            pending["resumed"] = True  # in memory only: the lock of its last restart is lost
             _pending_redeploys[pending["uuid"]] = pending
             _batch_queue.append(pending["uuid"])
             _unconfirmed.append(pending)
