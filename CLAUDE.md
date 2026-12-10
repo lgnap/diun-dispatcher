@@ -14,14 +14,14 @@ tests dans `test_main.py` (pytest). CI : `.github/workflows/docker.yml` publie
 l'image sur ghcr (push sur `main`, tags `v*`, lancement manuel possible).
 
 ## Commandes (vérifiées le 2026-10-08)
-- Tests : `.venv/bin/python -m pytest -q` (378 tests, environ 2 s).
+- Tests : `.venv/bin/python -m pytest -q` (414 tests, environ 2 s).
 - Lancer en local : `.venv/bin/uvicorn main:app --reload --port 8000` (avec un `.env`).
 - Conteneur : **Podman**, pas Docker, sur ce poste (`podman build -t diun-dispatcher .`).
 
 ## Variables d'environnement (noms seulement, voir `.env.sample` et le README)
 Requises : `COOLIFY_API_URL` (jamais `COOLIFY_URL`, que Coolify écrase), `COOLIFY_TOKEN`,
 `WEBHOOK_SECRET` (obligatoire). Optionnelles : `AUTO_DEPLOY`, `DATABASE_AUTO_DEPLOY`, `DEPLOY_DEBOUNCE_SECONDS`,
-`DISPATCHER_URL`, `APPRISE_URLS`, `NOTIFY_LEVEL`, `COOLIFY_PROBE_SECONDS`, `DEPLOY_PAUSE_SECONDS`, `IGNORE_CONTAINERS`, `SERIES_CHECK_HOUR`, `CACHE_FILE`,
+`DISPATCHER_URL`, `APPRISE_URLS`, `NOTIFY_LEVEL`, `COOLIFY_PROBE_SECONDS`, `DEPLOY_PAUSE_SECONDS`, `IGNORE_CONTAINERS`, `SERIES_CHECK_HOUR`, `MAINTENANCE_WINDOW`, `CACHE_FILE`,
 `COOLIFY_RESOURCE_UUID` (injecté par Coolify), `CF_ACCESS_CLIENT_ID`, `CF_ACCESS_CLIENT_SECRET`.
 
 ## Conventions
@@ -83,6 +83,16 @@ Requises : `COOLIFY_API_URL` (jamais `COOLIFY_URL`, que Coolify écrase), `COOLI
   services (un seul déploiement pour plusieurs conteneurs annexes). Pas de coordination avec `rebuild_applications`
   (aucun verrou commun) : une reconstruction sur image de base et ce déploiement peuvent se chevaucher.
 - Redéploiements en attente persistés (issue #24) : `pending_redeploys.json` (à côté de `CACHE_FILE`, volume `/data`, écriture atomique via fichier `.tmp` + `os.replace`) garde les redémarrages non acceptés par Coolify (`_unconfirmed`, dans l'ordre, un enregistrement par uuid fusionné à l'écriture, `since` = création) et `_coolify_missed` ; relus au démarrage (`resume_pending`), lot de reprise sans fenêtre de regroupement avec rapport « Resumed after a restart » ; reprise des manqués via la sonde Coolify habituelle. Une entrée n'est effacée qu'après acceptation (`result["ok"]`) : un refus la laisse, retentée au démarrage suivant, abandonnée après 24 h (`PENDING_ENTRY_MAX_AGE_SECONDS`). La reprise relit `AUTO_DEPLOY`/`DATABASE_AUTO_DEPLOY` : sinon une notification (non `info`) avec liens, entrées effacées. Chaque entrée porte `database` et `application` : la reprise remplit `_database_uuids` et `_application_uuids`, sinon une application reprise partirait vers le redémarrage d'un service. Toute entrée reprise (`resumed`, en mémoire seulement) attend le maintien de 5 min si elle porte `requested`, puis le retour du service à sa ligne de base (`wait_until_back`, sondage toutes les 15 s, abandon après 15 min, pas pour une application) : le verrou d'avant l'arrêt est perdu. Les `missed` malformées sont ignorées avec un avertissement (`_restore_missed`). Pas de `deploy_link` dans le fichier (il contient `WEBHOOK_SECRET`) : reconstruit. Le dispatcher (`COOLIFY_RESOURCE_UUID`) est redémarré en dernier, après le rapport (lot et rejeu), sans suivi ; **exception assumée** : son entrée est effacée AVANT l'appel à Coolify (Coolify peut tuer le conteneur avant la réponse : sinon boucle de redémarrage) ; un refus notifie l'échec avec le lien. L'heure de la demande (`requested`, la plus récente à la fusion, comme `since`) est écrite AVANT l'appel Coolify ; à la reprise `_last_restart_request` est réinitialisé et `run_redeploys` attend `hold_after_restart` (verrou tenu, `/deploy` refusé) : jamais deux redémarrages simultanés d'un service. `_save_pending_state` renvoie un booléen : si l'effacement de l'entrée du dispatcher n'est pas écrit, il ne se redémarre pas (notification d'échec avec lien).
+- Fenêtre de maintenance (issue #29, `MAINTENANCE_WINDOW=04:00-05:30`, heure locale, désactivée par défaut) : pendant la
+  fenêtre `send_notification` retient tout (`_held`, `held_notifications.json` à côté de `CACHE_FILE`, écriture atomique)
+  sauf `urgent=True` (webhook refusé) ; à la fermeture (`maintenance_window_loop`, ou au démarrage suivant via
+  `resume_held_notifications`) UN récapitulatif (`flush_held_notifications`). `subjects={"nextcloud": False}` dit de quoi
+  parle une notification : un échec est résolu si tous ses sujets en échec ont un succès plus tard dans la fenêtre
+  (ou, pour `COOLIFY_SUBJECT`, si Coolify répond à la fermeture) ; un échec sans sujet persiste toujours. Un échec
+  persistant rend le récapitulatif non `info` (envoyé même en `NOTIFY_LEVEL=failures`), sinon il est `info`. Toute
+  nouvelle notification d'échec ou de succès liée à une ressource doit passer `subjects`. Le fichier ne contient ni
+  `WEBHOOK_SECRET` ni `DISPATCHER_URL` (remplacés par des marques, remis à l'envoi) ni le jeton Coolify. Les comptes
+  rendus de plusieurs lots sont listés à la suite, pas fusionnés.
 - Image de base : reconstruction une à une, arrêt au premier échec, autre majeure = annonce. Un redémarrage du dispatcher au milieu d'une reconstruction la reprend au démarrage suivant (`rebuild_state.json` dans `/data`, volume obligatoire) : ne pas redéployer le dispatcher n'est plus nécessaire, mais le déploiement en cours se termine côté Coolify. Ne jamais afficher `WEBHOOK_SECRET` ni le jeton Coolify (ni dans les journaux).
 
 ## Reprise de session

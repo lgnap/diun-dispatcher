@@ -74,6 +74,7 @@ See [`docker-compose.yml`](docker-compose.yml) for a complete example.
 | `COOLIFY_PROBE_SECONDS` | `120` | While Coolify is unreachable, how often the dispatcher retries it. See [When Coolify is unreachable](#when-coolify-is-unreachable) |
 | `IGNORE_CONTAINERS`   | (none)  | Comma-separated container names to skip (e.g., `test-app,staging-db`) |
 | `SERIES_CHECK_HOUR`   | `5`     | Hour of the day (0-23, container time zone) of the daily virtual series check |
+| `MAINTENANCE_WINDOW`  | *(unset)* | `HH:MM-HH:MM` (container time zone), for instance `04:00-05:30`: notifications raised in that window are held and one summary is sent when it closes. See [Maintenance window](#maintenance-window-one-summary-instead-of-a-night-of-notifications) |
 | `CACHE_FILE`          | `/data/uuid_cache.json` | Path for UUID cache file. The other state files (`image_versions.json`, `rebuild_state.json`, `pending_redeploys.json`) live next to it, so `/data` must be a volume |
 | `COOLIFY_RESOURCE_UUID` | (set by Coolify) | The Coolify uuid of the dispatcher's own service, injected into the container by Coolify. Used to restart the dispatcher last. See [Restarts and the dispatcher's own update](#restarts-and-the-dispatchers-own-update) |
 | `CF_ACCESS_CLIENT_ID` | (none)  | Cloudflare Access client ID (if behind Cloudflare Access) |
@@ -609,6 +610,39 @@ Dropped notifications still appear in the logs (`NOTIFY_LEVEL=failures, not send
 The default is `all`; an unknown value falls back to `all` with a warning. Since a quiet
 dispatcher then means either "all went well" or "the dispatcher is down", consider an
 external check on [`/health`](#get-health).
+
+### Maintenance window: one summary instead of a night of notifications
+
+Hosts that upgrade and reboot at night (unattended upgrades around 04:00, reboots around 04:30)
+make the dispatcher see Coolify disappear and come back, services restart and batches resume.
+Most of it resolves by itself, and the notifications bury the one that matters in the morning.
+
+Set `MAINTENANCE_WINDOW=04:00-05:30` (local time of the container, so set `TZ`; a window may
+cross midnight, `23:30-00:30`). While the window is open the dispatcher works as usual, but
+every notification is **held** instead of sent. When the window closes, **one summary** is
+sent, with the time of each held notification:
+
+- **Still failing**: a failure that nothing fixed. A failed redeploy with no later success of
+  the same resource, Coolify still unreachable, missed updates left to you, or any failure
+  that names no resource. These come first, and the summary is then a failure: it is sent even
+  with `NOTIFY_LEVEL=failures`.
+- **Resolved during the window**: a failure followed, inside the window, by a success of the
+  same resource (Coolify unreachable then back, a redeploy that failed then succeeded).
+- **Other notifications**: successes and announcements (left out with `NOTIFY_LEVEL=failures`).
+
+With nothing still failing the summary is an announcement, which `NOTIFY_LEVEL=failures` drops.
+With nothing held, nothing is sent. Reports of several batches are listed one after the other,
+not merged.
+
+A failure that starts after the window is notified at once, as usual. A rejected webhook is
+never held: it may be someone probing the endpoint.
+
+The held notifications are kept in `held_notifications.json` next to `CACHE_FILE` (so `/data`
+must be a volume): a reboot in the middle of the window loses nothing, and if the dispatcher is
+down when the window closes the summary is sent at its next start. That file holds neither
+`WEBHOOK_SECRET` nor the address of the dispatcher (deploy links are put back when the summary
+is sent) nor the Coolify token. A malformed value of the variable logs a warning and turns the
+feature off.
 
 ## Cloudflare Access
 

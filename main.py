@@ -229,6 +229,12 @@ def log_environment_config():
     # Check the series follow-up (diun-dispatcher.follow labels)
     logger.info(f"SERIES_CHECK_HOUR: series check every day at {series_check_hour()}:00")
 
+    if maintenance_window():
+        logger.info(f"MAINTENANCE_WINDOW: notifications held during "
+                    f"{os.getenv('MAINTENANCE_WINDOW', '').strip()}, one summary at the end")
+    else:
+        logger.info("MAINTENANCE_WINDOW: not set, notifications are sent as they come")
+
     logger.info("=== End Configuration ===\n")
 
 
@@ -291,6 +297,7 @@ def _coolify_down(reason: str) -> None:
         "❌ Coolify unreachable — deployments paused",
         f"⚠️ {reason}\n\nUpdates reported by Diun meanwhile are not deployed. The dispatcher "
         f"retries every {coolify_probe_seconds()} s and sends one message when Coolify is back.",
+        subjects={COOLIFY_SUBJECT: False},
     )
     spawn(probe_coolify_until_back())
 
@@ -316,7 +323,9 @@ def _coolify_up(services: list[dict] | None = None) -> None:
     else:
         body = "No update was reported meanwhile."
     send_notification(load_apprise_urls(),
-                      f"✅ Coolify is back — {len(missed)} update(s) missed", body)
+                      f"✅ Coolify is back — {len(missed)} update(s) missed", body,
+                      # Missed updates are left to the user: nothing in a window resolves that
+                      subjects={COOLIFY_SUBJECT: True, **({"missed updates": False} if missed else {})})
 
 
 async def replay_missed(services: list[dict], missed: dict[str, dict]) -> None:
@@ -809,17 +818,217 @@ def notify_failures_only() -> bool:
     return level == "failures"
 
 
+# Maintenance window: hosts upgrade and reboot at night, and what the dispatcher sees
+# then (Coolify gone and back, restarts, resumed batches) mostly resolves by itself.
+# While the window is open the notifications are held; one summary closes it.
+HELD_FILE = CACHE_FILE.with_name("held_notifications.json")
+COOLIFY_SUBJECT = "Coolify"
+_SECRET_MARK = "\u27e6secret\u27e7"
+_DISPATCHER_MARK = "\u27e6dispatcher\u27e7"
+_held: list[dict] = []
+_window_warned: set[str] = set()
+
+
+def local_now() -> datetime:
+    return datetime.now()
+
+
+def maintenance_window() -> tuple[int, int] | None:
+    """MAINTENANCE_WINDOW=04:00-05:30 as minutes of the day (start, end), local time;
+    None when unset. A window may cross midnight. Malformed: a warning, feature off."""
+    raw = os.getenv("MAINTENANCE_WINDOW", "").strip()
+    if not raw:
+        return None
+    found = re.fullmatch(r"(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})", raw)
+    if found:
+        h1, m1, h2, m2 = map(int, found.groups())
+        if h1 < 24 and h2 < 24 and m1 < 60 and m2 < 60 and (h1, m1) != (h2, m2):
+            return h1 * 60 + m1, h2 * 60 + m2
+    if raw not in _window_warned:  # read at every notification: say it once
+        _window_warned.add(raw)
+        logger.warning(f"MAINTENANCE_WINDOW={raw} is not a window (expected HH:MM-HH:MM), "
+                       f"notifications are not held")
+    return None
+
+
+def in_maintenance_window(now: datetime | None = None) -> bool:
+    window = maintenance_window()
+    if window is None:
+        return False
+    start, end = window
+    now = now or local_now()
+    minute = now.hour * 60 + now.minute
+    return start <= minute < end if start < end else minute >= start or minute < end
+
+
+def seconds_until_window_end(now: datetime, end: int) -> float:
+    """Seconds from now to the next time the clock shows the end of the window."""
+    target = now.replace(hour=end // 60, minute=end % 60, second=0, microsecond=0)
+    if target <= now:
+        target += timedelta(days=1)
+    return (target - now).total_seconds()
+
+
+def _without_secrets(text: str) -> str:
+    """What may go to the disk: links carry WEBHOOK_SECRET, so the secret and the
+    address of the dispatcher are replaced by marks the summary turns back."""
+    token = os.getenv("COOLIFY_TOKEN", "").strip()
+    if token:
+        text = text.replace(token, "***")
+    secret = os.getenv("WEBHOOK_SECRET", "").strip()
+    if secret:
+        text = text.replace(secret, _SECRET_MARK)
+    dispatcher_url = os.getenv("DISPATCHER_URL", "").strip()
+    if dispatcher_url:
+        text = text.replace(dispatcher_url, _DISPATCHER_MARK)
+    return text
+
+
+def _with_secrets(text: str) -> str:
+    return (text.replace(_SECRET_MARK, os.getenv("WEBHOOK_SECRET", "").strip())
+            .replace(_DISPATCHER_MARK, os.getenv("DISPATCHER_URL", "").strip()))
+
+
+def _save_held() -> None:
+    """Written beside the file then renamed; no file when nothing is held."""
+    try:
+        if not _held:
+            HELD_FILE.unlink(missing_ok=True)
+            return
+        HELD_FILE.parent.mkdir(parents=True, exist_ok=True)
+        temporary = HELD_FILE.with_name(HELD_FILE.name + ".tmp")
+        temporary.write_text(json.dumps({"events": _held}, separators=(",", ":")))
+        os.replace(temporary, HELD_FILE)
+    except Exception as e:
+        logger.error(f"Could not write {HELD_FILE}: {e}")
+
+
+def _load_held() -> list[dict]:
+    """The valid held notifications of the file; the others are logged and left out."""
+    if not HELD_FILE.exists():
+        return []
+    try:
+        state = json.loads(HELD_FILE.read_text())
+        events = state["events"] if isinstance(state, dict) else None
+        if not isinstance(events, list):
+            raise ValueError("unexpected content")
+    except Exception as e:
+        logger.warning(f"Could not read {HELD_FILE}, held notifications are lost: {type(e).__name__}")
+        return []
+    valid = []
+    for e in events:
+        subjects = e.get("subjects", {}) if isinstance(e, dict) else None
+        if (isinstance(e, dict) and isinstance(e.get("title"), str) and isinstance(e.get("body"), str)
+                and isinstance(e.get("at"), (int, float)) and not isinstance(e.get("at"), bool)
+                and isinstance(subjects, dict)
+                and all(isinstance(k, str) and isinstance(v, bool) for k, v in subjects.items())):
+            valid.append({"at": e["at"], "title": e["title"], "body": e["body"],
+                          "info": bool(e.get("info")), "subjects": subjects})
+        else:
+            logger.warning(f"Ignoring a malformed held notification of {HELD_FILE}")
+    return valid
+
+
+def _hold_notification(title: str, body: str, info: bool, subjects: dict | None) -> None:
+    _held.append({"at": time.time(), "title": _without_secrets(title), "body": _without_secrets(body),
+                  "info": bool(info), "subjects": dict(subjects or {})})
+    _save_held()
+    logger.info(f"Maintenance window, held for the summary: {title}")
+
+
+def flush_held_notifications() -> None:
+    """The one message that closes a maintenance window. A held failure still holds
+    unless everything it was about succeeded later in the window (or, for Coolify, is
+    reachable now); one that says nothing of what it is about always holds. Something
+    still failing makes the summary a failure, sent even with NOTIFY_LEVEL=failures;
+    otherwise it is an announcement, which that level drops."""
+    events = list(_held)
+    _held.clear()
+    _save_held()
+    if not events:
+        return
+
+    def fixed_later(position: int, subject: str) -> bool:
+        if subject == COOLIFY_SUBJECT and not coolify_is_down():
+            return True
+        return any(later["subjects"].get(subject) is True for later in events[position + 1:])
+
+    failing, resolved, others = [], [], []
+    for position, event in enumerate(events):
+        if event["info"]:
+            others.append(event)
+            continue
+        failed = [subject for subject, ok in event["subjects"].items() if not ok]
+        if event["subjects"] and not failed:
+            others.append(event)  # sent whatever NOTIFY_LEVEL says, yet about a success only
+        elif failed and all(fixed_later(position, subject) for subject in failed):
+            resolved.append(event)
+        else:
+            failing.append(event)
+    if notify_failures_only():
+        others = [event for event in others if not event["info"]]
+
+    def listed(heading: str, group: list[dict]) -> str:
+        lines = [heading]
+        for event in group:
+            lines.append(f"• {datetime.fromtimestamp(event['at']).strftime('%H:%M')} "
+                         f"{_with_secrets(event['title'])}")
+            lines += [f"  {line}" if line else "" for line in _with_secrets(event["body"]).split("\n")]
+        return "\n".join(lines)
+
+    body = "\n\n".join(listed(heading, group) for heading, group in (
+        ("Still failing:", failing), ("Resolved during the window:", resolved),
+        ("Other notifications:", others)) if group)
+    raw = os.getenv("MAINTENANCE_WINDOW", "").strip()
+    window = f"Maintenance window {raw}" if maintenance_window() else "Maintenance window"
+    if failing:
+        title = f"❌ {window} — {len(failing)} problem(s) remain"
+    else:
+        title = f"✅ {window} — {len(events)} notification(s) held, nothing left to fix"
+    send_notification(load_apprise_urls(), title, body, info=not failing, urgent=True)
+
+
+def resume_held_notifications() -> None:
+    """At startup: take back what was held before the stop. The window closed while
+    the dispatcher was down (or is no longer configured): the summary goes now."""
+    _held[:0] = _load_held()
+    if _held and not in_maintenance_window():
+        flush_held_notifications()
+
+
+async def maintenance_window_loop() -> None:
+    window = maintenance_window()
+    if window is None:
+        return
+    while True:
+        await asyncio.sleep(seconds_until_window_end(local_now(), window[1]))
+        flush_held_notifications()
+
+
 def send_notification(urls: list[str], title: str, body: str, info: bool = False,
-                      alt_bodies: dict | None = None) -> None:
+                      alt_bodies: dict | None = None, subjects: dict | None = None,
+                      urgent: bool = False) -> None:
     """Send a notification. `info` marks what is not a failure (successes, announcements):
     NOTIFY_LEVEL=failures drops those. A call that forgets it errs on the side of sending.
 
     `alt_bodies` maps an Apprise NotifyFormat (HTML, MARKDOWN) to a formatted version of
     the body: each service gets the one matching its own format (a Pushover URL with
-    `?format=html` shows real bold), the others get the plain `body`."""
+    `?format=html` shows real bold), the others get the plain `body`.
+
+    During the maintenance window the notification is held for the summary, unless
+    `urgent`. `subjects` says what it is about and how that went ({"nextcloud": False}):
+    the summary uses it to tell a failure fixed later in the window from one that remains."""
+    if not urgent and in_maintenance_window():
+        _hold_notification(title, body, info, subjects)
+        return
     if info and notify_failures_only():
         logger.info(f"NOTIFY_LEVEL=failures, not sending: {title}")
         return
+    _deliver_notification(urls, title, body, alt_bodies)
+
+
+def _deliver_notification(urls: list[str], title: str, body: str,
+                          alt_bodies: dict | None = None) -> None:
     if not urls:
         logger.warning("No APPRISE_URLS configured, skipping notification")
         return
@@ -917,8 +1126,11 @@ async def startup_event():
     _load_image_versions()
     log_environment_config()
     resume_rebuild()
+    resume_held_notifications()
     resume_pending()
     _series_task = asyncio.create_task(series_check_loop())
+    if maintenance_window():
+        spawn(maintenance_window_loop())
 
 
 async def shutdown_event():
@@ -1077,6 +1289,7 @@ async def watch_deployment(coolify_url: str, coolify_token: str, uuid: str,
             f"\n\n⚠️ Redeploy triggered, but the service never came back."
             f"\n📊 Last status: {status}" + build_deploy_link(uuid),
         ),
+        subjects={container_name: False},
     )
 
 
@@ -1087,8 +1300,7 @@ def _notify_deployment_done(container_name: str, image: str, server: str,
         f"✅ {container_name} — deployed",
         build_notification_body(server, image, container_name,
                                 f"\n📊 Status: {status}{extra}"),
-
-        info=True,
+        info=True, subjects={container_name: True},
     )
 
 
@@ -1253,6 +1465,9 @@ async def send_redeploy_report(rows: list[tuple[dict, tuple]], notes: list[str],
     if not rows and not notes and not always and not after:
         return
     failed = [r for r in rows if not r[1][2]]
+    subjects: dict[str, bool] = {}
+    for _, (name, _, ok, _) in rows:
+        subjects[name] = ok and subjects.get(name, True)
     if failed:
         title = f"❌ {heading}{len(failed)} of {len(rows)} redeploys failed"
     elif rows:
@@ -1310,7 +1525,8 @@ async def send_redeploy_report(rows: list[tuple[dict, tuple]], notes: list[str],
         join(plain, tail),
         info=ok_is_info and not failed,
         alt_bodies={apprise.NotifyFormat.MARKDOWN: join(markdown, tail),
-                    apprise.NotifyFormat.HTML: join(html, tail_html)})
+                    apprise.NotifyFormat.HTML: join(html, tail_html)},
+        subjects=subjects)
 
 
 # What a restart of the dispatcher must not lose: the restarts not yet accepted by Coolify
@@ -1541,7 +1757,8 @@ async def _restart_self(coolify_url: str, coolify_token: str, uuid: str, pending
             send_notification(
                 load_apprise_urls(), f"❌ {', '.join(pending['containers'])} — auto-deploy could not be triggered",
                 build_notification_body(pending["server"], ", ".join(pending["images"]),
-                                        ", ".join(pending["containers"]), pending["deploy_link"]))
+                                        ", ".join(pending["containers"]), pending["deploy_link"]),
+                subjects={", ".join(pending["containers"]): False})
 
 
 async def _run_batch(coolify_url: str, coolify_token: str, resumed: bool = False) -> None:
@@ -1642,6 +1859,7 @@ async def _redeploy(coolify_url: str, coolify_token: str, uuid: str, pending: di
             f"❌ {containers} — auto-deploy could not be triggered",
             build_notification_body(pending["server"], images, containers,
                                     pending["deploy_link"]),
+            subjects={containers: False},
         )
         return
     if is_application:
@@ -1659,7 +1877,8 @@ async def _redeploy(coolify_url: str, coolify_token: str, uuid: str, pending: di
                 load_apprise_urls(),
                 f"❌ {containers} — deployment {outcome}",
                 build_notification_body(pending["server"], images, containers,
-                                        pending["deploy_link"]))
+                                        pending["deploy_link"]),
+                subjects={containers: False})
         return
     logger.info(f"Auto-deploy triggered for {containers} (service {uuid}), "
                 f"baseline status={baseline}")
@@ -2404,7 +2623,8 @@ async def _apply_series_upgrade(service: dict, service_name: str, target_tag: st
                      f"does COOLIFY_TOKEN have the read:sensitive permission?")
         send_notification(urls, f"❌ {service_name} — cannot upgrade to {target_tag}",
                           build_notification_body(server, target_tag, service_name,
-                                                  "\n\n⚠️ Compose not readable: nothing was changed."))
+                                                  "\n\n⚠️ Compose not readable: nothing was changed."),
+                          subjects={service_name: False})
         return "failed"
 
     old_image = entry["image"]
@@ -2416,7 +2636,8 @@ async def _apply_series_upgrade(service: dict, service_name: str, target_tag: st
         restored_text = "\n↩️ Original compose restored." if restored else ""
         send_notification(urls, f"❌ {service_name} {change} failed",
                           build_notification_body(server, new_image, service_name,
-                                                  f"\n\n⚠️ {reason}{restored_text}"))
+                                                  f"\n\n⚠️ {reason}{restored_text}"),
+                          subjects={service_name: False})
         return "failed"
 
     async def restore() -> bool:
@@ -2446,7 +2667,7 @@ async def _apply_series_upgrade(service: dict, service_name: str, target_tag: st
         send_notification(urls, f"✅ {service_name} {change} applied",
                           build_notification_body(server, new_image, service_name,
                                                   f"\n📊 Status: {status}{note}"),
-                          info=True)
+                          info=True, subjects={service_name: True})
         return "applied"
 
     restored = await restore()
@@ -2582,6 +2803,7 @@ def notify_rejected_webhook(request: Request, reason: str) -> None:
         f"⚠️ {request.method} {request.url.path} was refused with: {reason}.\n"
         f"Further identical rejections are not notified for "
         f"{REJECTED_WEBHOOK_NOTIFY_INTERVAL_SECONDS // 60} min.",
+        urgent=True,  # someone may be probing the endpoint: not for the morning
     )
 
 

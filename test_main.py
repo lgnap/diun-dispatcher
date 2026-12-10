@@ -20,6 +20,7 @@ def _isolated_image_versions(tmp_path):
     with patch.object(main, "VERSIONS_FILE", tmp_path / "image_versions.json"), \
          patch.object(main, "REBUILD_STATE_FILE", tmp_path / "rebuild_state.json"), \
          patch.object(main, "PENDING_STATE_FILE", tmp_path / "pending_redeploys.json", create=True), \
+         patch.object(main, "HELD_FILE", tmp_path / "held_notifications.json", create=True), \
          patch.object(main, "current_image_version", new=AsyncMock(return_value=None)), \
          patch.object(main, "get_coolify_databases", new=AsyncMock(return_value=[])), \
          patch.object(main, "get_application_names", new=AsyncMock(return_value={})), \
@@ -4890,3 +4891,404 @@ def test_the_dispatcher_does_not_restart_itself_when_its_state_cannot_be_written
     assert triggered == [], "the dispatcher stays up"
     failures = [n for n in notes if n[2].get("info") is not True]
     assert failures and "http://d/deploy?uuid=x" in failures[-1][1]
+
+
+# ============================================================================
+# Maintenance window (issue #29): notifications raised while it is open are held,
+# one summary is sent when it closes.
+# ============================================================================
+
+from datetime import datetime as _datetime
+
+WINDOW_ENV = {"MAINTENANCE_WINDOW": "04:00-05:30", "APPRISE_URLS": "json://localhost",
+              "WEBHOOK_SECRET": "s3cret-value", "DISPATCHER_URL": "http://dispatcher",
+              "COOLIFY_TOKEN": "t0ken-value"}
+
+
+def _at(hour, minute=0):
+    return _datetime(2026, 12, 10, hour, minute)
+
+
+class _Window:
+    """The dispatcher with a maintenance window, a clock the test moves and the
+    notifications really delivered."""
+
+    def __init__(self, env=None, hour=4, minute=10):
+        self.env = {**WINDOW_ENV, **(env or {})}
+        self.now = _at(hour, minute)
+        self.sent = []
+
+    def __enter__(self):
+        import main
+        main._held.clear()
+        main._coolify_down_since = None
+        self._patches = [
+            patch.dict(os.environ, self.env, clear=True),
+            patch("main.local_now", new=lambda: self.now),
+            patch("main.time.time", new=lambda: self.now.timestamp()),
+            patch("main._deliver_notification",
+                  new=lambda urls, title, body, alt_bodies=None: self.sent.append((title, body))),
+        ]
+        for p in self._patches:
+            p.start()
+        return self
+
+    def __exit__(self, *exc):
+        import main
+        for p in reversed(self._patches):
+            p.stop()
+        main._held.clear()
+        main._coolify_down_since = None
+
+    def clock(self, hour, minute=0):
+        self.now = _at(hour, minute)
+
+    def notify(self, title, body="body", **kwargs):
+        import main
+        main.send_notification(["json://localhost"], title, body, **kwargs)
+
+    def restart(self):
+        """What a restart of the process does: the memory is gone, the file stays."""
+        import main
+        main._held.clear()
+        main.resume_held_notifications()
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("04:00-05:30", (240, 330)), ("4:00 - 5:30", (240, 330)), ("23:30-00:30", (1410, 30)),
+    ("", None), ("  ", None)])
+def test_maintenance_window_is_read_from_the_environment(raw, expected):
+    import main
+    with patch.dict(os.environ, {"MAINTENANCE_WINDOW": raw}, clear=True):
+        assert main.maintenance_window() == expected
+    with patch.dict(os.environ, {}, clear=True):
+        assert main.maintenance_window() is None
+
+
+@pytest.mark.parametrize("raw", ["04:00", "4-5", "25:00-26:00", "04:60-05:00", "04:00-04:00", "night"])
+def test_a_malformed_maintenance_window_disables_the_feature_with_a_warning(raw, caplog):
+    import main
+    with patch.dict(os.environ, {"MAINTENANCE_WINDOW": raw}, clear=True), caplog.at_level("WARNING"):
+        assert main.maintenance_window() is None
+        assert main.in_maintenance_window(_at(4, 10)) is False
+    assert "MAINTENANCE_WINDOW" in caplog.text
+
+
+def test_the_window_is_open_from_its_start_to_just_before_its_end():
+    import main
+    with patch.dict(os.environ, {"MAINTENANCE_WINDOW": "04:00-05:30"}, clear=True):
+        assert [main.in_maintenance_window(_at(h, m)) for h, m in
+                [(3, 59), (4, 0), (5, 29), (5, 30), (16, 0)]] == [False, True, True, False, False]
+    with patch.dict(os.environ, {"MAINTENANCE_WINDOW": "23:30-00:30"}, clear=True):
+        assert [main.in_maintenance_window(_at(h, m)) for h, m in
+                [(23, 29), (23, 30), (0, 0), (0, 29), (0, 30)]] == [False, True, True, True, False]
+
+
+def test_seconds_until_the_end_of_the_window():
+    import main
+    assert main.seconds_until_window_end(_at(4, 10), 330) == 80 * 60
+    assert main.seconds_until_window_end(_at(5, 30), 330) == 24 * 3600, "the next one, tomorrow"
+    assert main.seconds_until_window_end(_at(23, 45), 30) == 45 * 60
+
+
+def test_without_a_window_a_notification_is_sent_at_once():
+    import main
+    with _Window(env={"MAINTENANCE_WINDOW": ""}) as w:
+        w.notify("❌ nextcloud — deployment failed")
+        assert [t for t, _ in w.sent] == ["❌ nextcloud — deployment failed"]
+        assert main._held == [] and not main.HELD_FILE.exists()
+
+
+def test_a_notification_raised_in_the_window_is_held():
+    import main
+    with _Window() as w:
+        w.notify("❌ nextcloud — deployment failed")
+        w.notify("✅ mealie — deployed", info=True)
+        assert w.sent == []
+        assert [e["title"] for e in main._held] == ["❌ nextcloud — deployment failed", "✅ mealie — deployed"]
+        assert len(json.loads(main.HELD_FILE.read_text())["events"]) == 2
+
+
+def test_a_notification_raised_after_the_window_is_sent_at_once():
+    import main
+    with _Window(hour=5, minute=31) as w:
+        w.notify("❌ nextcloud — deployment failed")
+        assert [t for t, _ in w.sent] == ["❌ nextcloud — deployment failed"] and main._held == []
+
+
+def test_one_summary_lists_everything_held_when_the_window_closes():
+    import main
+    with _Window() as w:
+        w.notify("✅ mealie — deployed", "mealie body", info=True)
+        w.clock(4, 45)
+        w.notify("🆕 n8n 1.2 → 1.3 available", "n8n body", info=True)
+        w.clock(5, 30)
+        main.flush_held_notifications()
+        assert len(w.sent) == 1
+        title, body = w.sent[0]
+        assert title.startswith("✅ Maintenance window 04:00-05:30") and "2 notification" in title
+        assert body.index("04:10 ✅ mealie — deployed") < body.index("04:45 🆕 n8n 1.2 → 1.3 available")
+        assert "mealie body" in body and "n8n body" in body
+        assert main._held == [] and not main.HELD_FILE.exists()
+        main.flush_held_notifications()
+        assert len(w.sent) == 1, "nothing held: nothing sent"
+
+
+def _summary_kwargs(w):
+    """Close the window, return the title, body and keyword arguments of the summary."""
+    import main
+    calls = []
+    real = main.send_notification
+
+    def spy(urls, title, body, **kwargs):
+        calls.append((title, body, kwargs))
+        real(urls, title, body, **kwargs)
+
+    w.clock(5, 30)
+    with patch("main.send_notification", new=spy):
+        main.flush_held_notifications()
+    assert len(calls) == 1
+    return calls[0]
+
+
+def test_coolify_down_then_back_in_the_window_is_a_resolved_line_of_an_info_summary():
+    import main
+    with _Window() as w, patch("main.spawn", new=lambda c: c.close()):
+        main._coolify_down("530 from the tunnel")
+        assert main.coolify_is_down() and w.sent == []
+        w.clock(4, 40)
+        main._coolify_up()
+        title, body, kwargs = _summary_kwargs(w)
+        assert kwargs["info"] is True and title.startswith("✅")
+        assert "Resolved during the window" in body and "Still failing" not in body
+        assert body.index("04:10 ❌ Coolify unreachable") < body.index("04:40 ✅ Coolify is back")
+
+
+def test_a_resolved_only_summary_is_dropped_by_notify_level_failures():
+    import main
+    with _Window(env={"NOTIFY_LEVEL": "failures"}) as w, patch("main.spawn", new=lambda c: c.close()):
+        main._coolify_down("530 from the tunnel")
+        w.clock(4, 40)
+        main._coolify_up()
+        w.clock(5, 30)
+        main.flush_held_notifications()
+        assert w.sent == [] and main._held == []
+
+
+def test_coolify_back_with_missed_updates_left_to_the_user_is_still_failing():
+    import main
+    with _Window(env={"AUTO_DEPLOY": "false"}) as w, patch("main.spawn", new=lambda c: c.close()):
+        main._coolify_down("530 from the tunnel")
+        main._coolify_missed["nextcloud:34"] = "nextcloud"
+        w.clock(4, 40)
+        main._coolify_up()
+        main._coolify_missed.clear()
+        title, body, kwargs = _summary_kwargs(w)
+        assert kwargs.get("info", False) is False and "1 problem" in title
+        assert body.index("Still failing") < body.index("04:40 ✅ Coolify is back — 1 update(s) missed")
+        assert body.index("Resolved during the window") < body.index("04:10 ❌ Coolify unreachable")
+
+
+def test_coolify_still_down_when_the_window_closes_is_a_failure_summary():
+    import main
+    with _Window(env={"NOTIFY_LEVEL": "failures"}) as w, patch("main.spawn", new=lambda c: c.close()):
+        main._coolify_down("530 from the tunnel")
+        w.notify("✅ mealie — deployed", info=True, subjects={"mealie": True})
+        title, body, kwargs = _summary_kwargs(w)
+        assert kwargs.get("info", False) is False and title.startswith("❌") and "1 problem" in title
+        assert len(w.sent) == 1, "sent even with NOTIFY_LEVEL=failures"
+        assert "Still failing" in body and "04:10 ❌ Coolify unreachable" in body
+        assert "mealie" not in body, "NOTIFY_LEVEL=failures: successes stay out"
+
+
+def test_a_failed_redeploy_without_a_later_success_is_still_failing():
+    with _Window() as w:
+        w.notify("❌ 1 of 2 redeploys failed", "report", subjects={"nextcloud": False, "mealie": True})
+        w.clock(4, 50)
+        w.notify("✅ mealie — deployed", info=True, subjects={"mealie": True})
+        title, body, kwargs = _summary_kwargs(w)
+        assert kwargs.get("info", False) is False and "1 problem" in title
+        assert body.index("Still failing") < body.index("04:10 ❌ 1 of 2 redeploys failed")
+        assert body.index("04:10 ❌ 1 of 2 redeploys failed") < body.index("Other notifications")
+
+
+def test_a_failed_redeploy_followed_by_a_success_of_the_same_resource_is_resolved():
+    with _Window() as w:
+        w.notify("❌ nextcloud — auto-deploy could not be triggered", subjects={"nextcloud": False})
+        w.clock(4, 50)
+        w.notify("✅ 1 redeployed", "report", info=True, subjects={"nextcloud": True})
+        title, body, kwargs = _summary_kwargs(w)
+        assert kwargs["info"] is True and "Still failing" not in body
+        assert "Resolved during the window" in body
+
+
+def test_a_success_before_the_failure_does_not_resolve_it():
+    with _Window() as w:
+        w.notify("✅ nextcloud — deployed", info=True, subjects={"nextcloud": True})
+        w.clock(4, 50)
+        w.notify("❌ nextcloud — deployment status unknown", subjects={"nextcloud": False})
+        title, body, kwargs = _summary_kwargs(w)
+        assert kwargs.get("info", False) is False and "Still failing" in body
+
+
+def test_a_failure_about_nothing_in_particular_is_still_failing():
+    with _Window() as w:
+        w.notify("⚠️ 2 pending update(s) not applied after a restart")
+        w.notify("✅ nextcloud — deployed", info=True, subjects={"nextcloud": True})
+        title, body, kwargs = _summary_kwargs(w)
+        assert kwargs.get("info", False) is False and "1 problem" in title
+
+
+def test_a_restart_inside_the_window_loses_nothing():
+    import main
+    with _Window() as w:
+        w.notify("❌ nextcloud — deployment failed", subjects={"nextcloud": False})
+        w.clock(4, 30)
+        w.restart()
+        assert w.sent == [], "still in the window: nothing sent at the start"
+        w.notify("✅ mealie — deployed", info=True)
+        w.clock(5, 30)
+        main.flush_held_notifications()
+        assert len(w.sent) == 1
+        assert "04:10 ❌ nextcloud — deployment failed" in w.sent[0][1] and "04:30 ✅ mealie" in w.sent[0][1]
+
+
+def test_the_summary_is_sent_at_the_next_start_when_the_dispatcher_was_down_at_the_end():
+    import main
+    with _Window() as w:
+        w.notify("❌ nextcloud — deployment failed", subjects={"nextcloud": False})
+        w.clock(6, 0)
+        w.restart()
+        assert len(w.sent) == 1 and "04:10 ❌ nextcloud — deployment failed" in w.sent[0][1]
+        assert not main.HELD_FILE.exists()
+
+
+def test_the_summary_is_sent_at_the_next_start_when_the_window_is_no_longer_configured():
+    with _Window() as w:
+        w.notify("❌ nextcloud — deployment failed")
+        w.clock(4, 20)
+        with patch.dict(os.environ, {"MAINTENANCE_WINDOW": ""}):
+            w.restart()
+        assert len(w.sent) == 1 and w.sent[0][0].startswith("❌ Maintenance window —")
+
+
+def test_the_held_file_holds_no_secret_and_the_summary_gets_its_links_back():
+    import main
+    with _Window() as w:
+        link = main.build_deploy_link("abcdefgh12345678")
+        assert "secret=s3cret-value" in link and "http://dispatcher/deploy" in link
+        w.notify("❌ nextcloud — deployment failed", "Status: exited" + link)
+        w.notify("❌ odd", "token t0ken-value leaked")
+        text = main.HELD_FILE.read_text()
+        assert "s3cret" not in text and "http://dispatcher" not in text and "t0ken" not in text
+        w.restart()
+        w.clock(5, 30)
+        main.flush_held_notifications()
+        assert "http://dispatcher/deploy?uuid=abcdefgh&secret=s3cret-value" in w.sent[0][1], \
+            "the deploy link is rebuilt in the summary"
+        assert "t0ken" not in w.sent[0][1]
+
+
+def test_malformed_held_notifications_are_ignored_with_a_warning(caplog):
+    import main
+    with _Window() as w:
+        good = {"at": _at(4, 10).timestamp(), "title": "❌ nextcloud — deployment failed", "body": "b",
+                "info": False, "subjects": {"nextcloud": False}}
+        main.HELD_FILE.write_text(json.dumps({"events": [
+            "x", {"title": "no time"}, {**good, "title": 5}, {**good, "subjects": ["a"]},
+            {**good, "at": "soon"}, good]}))
+        with caplog.at_level("WARNING"):
+            w.restart()
+        assert [e["title"] for e in main._held] == ["❌ nextcloud — deployment failed"]
+        assert caplog.text.count("Ignoring a malformed held notification") == 5
+        for content in ("{not json", "[1, 2]", '{"events": 3}'):
+            main.HELD_FILE.write_text(content)
+            w.restart()
+            assert main._held == []
+
+
+def test_a_rejected_webhook_is_notified_at_once_even_in_the_window():
+    import main
+    with _Window() as w:
+        w.notify("❌ Webhook rejected — invalid secret", urgent=True)
+        assert [t for t, _ in w.sent] == ["❌ Webhook rejected — invalid secret"] and main._held == []
+
+
+def test_the_webhook_rejection_is_marked_urgent():
+    import main
+    main._rejected_webhook_last_notified.clear()
+    client = TestClient(app)
+    with patch.dict(os.environ, {"WEBHOOK_SECRET": "right"}, clear=True), \
+         patch("main.send_notification") as notify:
+        assert client.post("/webhook", json={}, headers={"X-Diun-Secret": "wrong"}).status_code == 401
+    assert notify.call_args.kwargs.get("urgent") is True
+
+
+def test_the_loop_sends_the_summary_when_the_window_closes():
+    import asyncio
+    import main
+
+    class Stop(Exception):
+        pass
+
+    with _Window() as w:
+        w.notify("❌ nextcloud — deployment failed")
+        slept = []
+
+        async def sleep(seconds):
+            slept.append(seconds)
+            if len(slept) == 2:
+                raise Stop
+            w.clock(5, 30)
+
+        with patch("main.asyncio.sleep", new=sleep), pytest.raises(Stop):
+            asyncio.run(main.maintenance_window_loop())
+        assert slept == [80 * 60, 24 * 3600] and len(w.sent) == 1
+
+
+def test_the_loop_does_not_run_without_a_window():
+    import asyncio
+    import main
+    with patch.dict(os.environ, {}, clear=True), patch("main.asyncio.sleep", new=AsyncMock()) as sleep:
+        asyncio.run(main.maintenance_window_loop())
+    sleep.assert_not_awaited()
+
+
+def test_the_notifications_say_what_they_are_about():
+    import asyncio
+    import main
+    calls = []
+    with patch.dict(os.environ, WINDOW_ENV, clear=True), \
+         patch("main.send_notification", new=lambda urls, title, body, **k: calls.append((title, k))), \
+         patch("main.spawn", new=lambda c: c.close()):
+        main._coolify_down_since = None
+        main._coolify_down("530")
+        main._coolify_up()
+        rows = [({"uuid": "svc-1", "server": "host"}, ("nextcloud", "nextcloud:34", True, "deployed")),
+                ({"uuid": "svc-2", "server": "host"}, ("mealie", "mealie:2", False, "never came back"))]
+        asyncio.run(main.send_redeploy_report(rows, [], "", always=False, ok_is_info=True))
+    assert calls[0][1]["subjects"] == {main.COOLIFY_SUBJECT: False}
+    assert calls[1][1]["subjects"] == {main.COOLIFY_SUBJECT: True}
+    assert calls[2][1]["subjects"] == {"nextcloud": True, "mealie": False}
+
+
+def test_startup_resumes_the_held_notifications_and_starts_the_loop():
+    import asyncio
+    import main
+    started = []
+
+    async def loop():
+        started.append("loop")
+
+    async def run():
+        await main.startup_event()
+        await asyncio.sleep(0)
+        main._series_task.cancel()
+
+    with patch.dict(os.environ, {"WEBHOOK_SECRET": "x", "MAINTENANCE_WINDOW": "04:00-05:30"}, clear=True), \
+         patch("main.resume_held_notifications", new=lambda: started.append("resume")), \
+         patch("main.maintenance_window_loop", new=loop), \
+         patch("main.resume_rebuild"), patch("main.resume_pending"), \
+         patch("main._load_cache_from_disk"), patch("main.series_check_loop", new=AsyncMock()):
+        asyncio.run(run())
+    assert started == ["resume", "loop"]
