@@ -2585,6 +2585,114 @@ def notify_rejected_webhook(request: Request, reason: str) -> None:
     )
 
 
+PROXY_CONTAINER = "coolify-proxy"
+
+
+def proxy_auto_update_servers() -> set[str]:
+    """Server names whose Coolify proxy may be restarted by itself (lowercase)."""
+    raw = os.getenv("PROXY_AUTO_UPDATE_SERVERS", "")
+    return {name.strip().lower() for name in raw.split(",") if name.strip()}
+
+
+def find_server_by_name(servers: list[dict], name: str) -> dict | None:
+    """The Coolify server called `name`; Diun reports it as the hostname of its container."""
+    wanted = name.split(".")[0].strip().lower()
+    for server in servers:
+        if (server.get("name") or "").strip().lower() == wanted:
+            return server
+    return None
+
+
+async def get_coolify_servers(coolify_url: str, coolify_token: str) -> list[dict]:
+    url = f"{coolify_url.rstrip('/')}/api/v1/servers"
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            resp = await client.get(url, headers=_coolify_headers(coolify_token))
+            resp.raise_for_status()
+            return resp.json()
+    except Exception as e:
+        logger.warning(f"Could not list servers: {type(e).__name__}")
+        return []
+
+
+async def get_proxy_status(coolify_url: str, coolify_token: str, server_uuid: str) -> str | None:
+    url = f"{coolify_url.rstrip('/')}/api/v1/servers/{server_uuid}/proxy"
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            resp = await client.get(url, headers=_coolify_headers(coolify_token))
+            resp.raise_for_status()
+            return resp.json().get("status")
+    except Exception as e:
+        logger.warning(f"Could not read the proxy status of {server_uuid}: {type(e).__name__}")
+        return None
+
+
+async def restart_proxy(coolify_url: str, coolify_token: str, server_uuid: str) -> bool:
+    """Queue a proxy restart: Coolify pulls the image again and recreates the container."""
+    url = f"{coolify_url.rstrip('/')}/api/v1/servers/{server_uuid}/proxy/restart"
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            resp = await client.post(url, headers=_coolify_headers(coolify_token))
+            resp.raise_for_status()
+            return True
+    except Exception as e:
+        logger.error(f"✗ Proxy restart refused for {server_uuid}: {type(e).__name__}")
+        return False
+
+
+async def update_proxy(coolify_url: str, coolify_token: str, server: dict, image: str,
+                       apprise_urls: list[str], timeout: float = 180, interval: float = 5) -> bool:
+    """Restart a server's proxy, then wait for it to report running again."""
+    name = server.get("name", "?")
+    if not await restart_proxy(coolify_url, coolify_token, server["uuid"]):
+        send_notification(apprise_urls, f"❌ {name} proxy — restart refused by Coolify",
+                          build_notification_body(name, image, PROXY_CONTAINER))
+        return False
+    # Give the restart time to take the proxy down before trusting "running"
+    await asyncio.sleep(interval)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if await get_proxy_status(coolify_url, coolify_token, server["uuid"]) == "running":
+            send_notification(apprise_urls, f"✅ {name} proxy — updated",
+                              build_notification_body(name, image, PROXY_CONTAINER), info=True)
+            return True
+        await asyncio.sleep(interval)
+    send_notification(apprise_urls, f"❌ {name} proxy — not running after the restart",
+                      build_notification_body(name, image, PROXY_CONTAINER))
+    return False
+
+
+async def handle_proxy_event(hostname: str, image: str, status: str, coolify_url: str,
+                             coolify_token: str, apprise_urls: list[str]) -> JSONResponse:
+    """A new image for a server's Coolify proxy, which is no Coolify service.
+
+    Diun's hostname (set to the server name in each Diun service) says which server
+    it is. Only servers in PROXY_AUTO_UPDATE_SERVERS restart by themselves; for the
+    others the user is told.
+    """
+    if status != "update":
+        return JSONResponse({"ok": True, "action": "proxy-ignored"})
+    if not (coolify_url and coolify_token):
+        return JSONResponse({"ok": True, "action": "proxy-no-coolify"})
+    server = find_server_by_name(await get_coolify_servers(coolify_url, coolify_token), hostname)
+    if not server:
+        send_notification(
+            apprise_urls, f"⚠️ {PROXY_CONTAINER} — new image, server unknown",
+            build_notification_body(hostname, image, PROXY_CONTAINER,
+                                    "\n\nThe Diun hostname matches no Coolify server: restart its proxy by hand."))
+        return JSONResponse({"ok": True, "action": "proxy-unknown-server"})
+    name = server["name"]
+    if name.lower() not in proxy_auto_update_servers():
+        send_notification(
+            apprise_urls, f"⬆️ {name} proxy — new image available",
+            build_notification_body(name, image, PROXY_CONTAINER,
+                                    "\n\nNo automatic restart for this server: restart its proxy in Coolify."),
+            info=True)
+        return JSONResponse({"ok": True, "action": "proxy-notified"})
+    spawn(update_proxy(coolify_url, coolify_token, server, image, apprise_urls))
+    return JSONResponse({"ok": True, "action": "proxy-restart"})
+
+
 # Diun sends webhooks with GET by default (JSON in the body); accept both.
 @app.api_route("/webhook", methods=["GET", "POST"])
 async def diun_webhook(request: Request):
@@ -2653,6 +2761,9 @@ async def diun_webhook(request: Request):
 
     coolify_url = os.getenv("COOLIFY_API_URL", "").strip()
     coolify_token = os.getenv("COOLIFY_TOKEN", "").strip()
+
+    if container_name == PROXY_CONTAINER:
+        return await handle_proxy_event(hostname, image, status, coolify_url, coolify_token, apprise_urls)
 
     uuid = None
     matched_service = None

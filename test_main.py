@@ -1,3 +1,4 @@
+import asyncio
 import os
 import json
 import time
@@ -4890,3 +4891,95 @@ def test_the_dispatcher_does_not_restart_itself_when_its_state_cannot_be_written
     assert triggered == [], "the dispatcher stays up"
     failures = [n for n in notes if n[2].get("info") is not True]
     assert failures and "http://d/deploy?uuid=x" in failures[-1][1]
+
+
+# ============================================================================
+# Coolify proxy (not a Coolify service): restart by server, allowlist
+# ============================================================================
+import main as _main
+
+PROXY_SERVERS = [{"name": "Marie", "uuid": "srv-marie"}, {"name": "Boum", "uuid": "srv-boum"}]
+
+
+def _proxy_payload(hostname="marie", status="update"):
+    return {"hostname": hostname, "status": status,
+            "image": "docker.io/library/traefik:v3.8",
+            "metadata": {"ctn_names": "coolify-proxy"}}
+
+
+def _post_proxy(payload, allowlist="marie"):
+    env = {"COOLIFY_API_URL": "https://c.example", "COOLIFY_TOKEN": "t",
+           "PROXY_AUTO_UPDATE_SERVERS": allowlist}
+    with patch.dict(os.environ, env), \
+         patch('main.get_coolify_servers', AsyncMock(return_value=PROXY_SERVERS)), \
+         patch('main.spawn') as spawn_mock, \
+         patch('main.send_notification') as notify:
+        resp = client.post("/webhook", json=payload)
+        for call in spawn_mock.call_args_list:
+            call.args[0].close()
+        return resp, spawn_mock, notify
+
+
+def test_find_server_by_name_is_case_and_domain_insensitive():
+    assert _main.find_server_by_name(PROXY_SERVERS, "MARIE.lan")["uuid"] == "srv-marie"
+    assert _main.find_server_by_name(PROXY_SERVERS, "ba1683f8870c") is None
+
+
+def test_proxy_allowlisted_server_restarts():
+    resp, spawn_mock, _ = _post_proxy(_proxy_payload("marie"))
+    assert resp.json()["action"] == "proxy-restart"
+    spawn_mock.assert_called_once()
+
+
+def test_proxy_server_outside_the_allowlist_is_only_notified():
+    resp, spawn_mock, notify = _post_proxy(_proxy_payload("boum"))
+    assert resp.json()["action"] == "proxy-notified"
+    spawn_mock.assert_not_called()
+    notify.assert_called_once()
+
+
+def test_proxy_unknown_hostname_asks_the_user():
+    resp, spawn_mock, notify = _post_proxy(_proxy_payload("ba1683f8870c"))
+    assert resp.json()["action"] == "proxy-unknown-server"
+    spawn_mock.assert_not_called()
+    notify.assert_called_once()
+    assert notify.call_args.kwargs.get("info") is not True
+
+
+def test_proxy_new_tag_is_ignored():
+    resp, spawn_mock, notify = _post_proxy(_proxy_payload("marie", status="new"))
+    assert resp.json()["action"] == "proxy-ignored"
+    spawn_mock.assert_not_called()
+    notify.assert_not_called()
+
+
+def test_empty_allowlist_restarts_nothing():
+    resp, spawn_mock, _ = _post_proxy(_proxy_payload("marie"), allowlist="")
+    assert resp.json()["action"] == "proxy-notified"
+    spawn_mock.assert_not_called()
+
+
+def test_update_proxy_reports_success_once_running():
+    with patch('main.restart_proxy', AsyncMock(return_value=True)), \
+         patch('main.get_proxy_status', AsyncMock(side_effect=["exited", "running"])), \
+         patch('main.send_notification') as notify:
+        ok = asyncio.run(_main.update_proxy("u", "t", PROXY_SERVERS[0], "traefik:v3.8", [], timeout=5, interval=0))
+    assert ok is True
+    assert "updated" in notify.call_args.args[1]
+
+
+def test_update_proxy_fails_when_the_restart_is_refused():
+    with patch('main.restart_proxy', AsyncMock(return_value=False)), \
+         patch('main.send_notification') as notify:
+        ok = asyncio.run(_main.update_proxy("u", "t", PROXY_SERVERS[0], "traefik:v3.8", [], timeout=5, interval=0))
+    assert ok is False
+    assert "refused" in notify.call_args.args[1]
+
+
+def test_update_proxy_fails_when_it_never_comes_back():
+    with patch('main.restart_proxy', AsyncMock(return_value=True)), \
+         patch('main.get_proxy_status', AsyncMock(return_value="exited")), \
+         patch('main.send_notification') as notify:
+        ok = asyncio.run(_main.update_proxy("u", "t", PROXY_SERVERS[0], "traefik:v3.8", [], timeout=0.05, interval=0.01))
+    assert ok is False
+    assert "not running" in notify.call_args.args[1]
